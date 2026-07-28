@@ -1,160 +1,1028 @@
+// server/controllers/propertyController.js
+const asyncHandler = require('express-async-handler');
+const mongoose = require('mongoose');
 const Property = require('../models/Property');
+const User = require('../models/User');
+const APIFeatures = require('../utils/apiFeatures');
+const { uploadToCloudinary } = require('../config/cloudinary');
+const { logAction, buildAuteur } = require('../services/actionLogService');
+const logger = require('../utils/logger');
+const { notify, notifyMany } = require('../services/notificationService');
+const Accommodation = require('../models/Accommodation');
+const RatePlan = require('../models/RatePlan');
+const { isPubliclyVisible } = require('../services/accommodationService');
+const { buildPropertyMongoFilter } = require('../services/propertyFilterService');
+// Sprint A (séparation Vente/Location) — fiches satellites embarquées dans
+// GET /api/properties/:id pour le préremplissage d'édition
+// (SalePropertyForm/RentalPropertyForm), même convention que `accommodation`.
+const SaleManagement = require('../models/SaleManagement');
+const RentalManagement = require('../models/RentalManagement');
 
-// @desc    Récupérer les biens publiés
-// @route   GET /api/properties
-// @access  Public
-const getProperties = async (req, res, next) => {
-    try {
-        // Ne renvoie que les propriétés qui ont été approuvées par un admin
-        const properties = await Property.find({ isPublished: true }).populate('owner', 'name');
-        res.json(properties);
-    } catch (error) {
-        next(error);
-    }
+/**
+ * Projection publique de SaleManagement — jamais le document complet côté
+ * public (GET /api/properties/:id utilise `optionalAuth`, donc accessible
+ * sans authentification). Exclut `manager`/`createdBy`/`updatedBy` (identifiants
+ * internes), `agencyCommission`/`sellerConditions` (négociation interne),
+ * `publicationStatus` (workflow interne), `ownershipDocumentType`/
+ * `ownershipDocumentAvailable` (situation juridique détaillée, réservée au
+ * staff/propriétaire). Seules les informations commerciales de vente
+ * réellement nécessaires à l'annonce sont exposées.
+ */
+function serializeSalePublic(sale) {
+  const { negotiable, legalStatus, financingAccepted } = sale.toObject ? sale.toObject() : sale;
+  return { negotiable, legalStatus, financingAccepted };
+}
+
+/**
+ * Projection publique de RentalManagement — jamais le document complet côté
+ * public. Exclut tout ce qui relève du dossier locatif opérationnel :
+ * `currentTenant`, `activeLease`, `occupancyStatus`, `availabilityStatus`,
+ * `publicationStatus`/`publicationPolicy`/`publicationAuthorized`, `manager`,
+ * `managementFee` (frais internes d'agence), `mandateStartAt`/`mandateEndAt`,
+ * `maintenanceStatus`/`maintenanceReason`, `noticeStartedAt`/`plannedExitAt`/
+ * `exitInspectionClearedAt`, `publicationReadiness`, `workflowHistory`
+ * (acteurs + commentaires internes), `actionRequests`. Seules les
+ * informations utiles à un locataire potentiel sont exposées.
+ */
+// Champs présents à la fois sur Property (historique, Sprint 2 et avant) et
+// RentalManagement (Sprint A) — voir server/docs/PROPERTY_TRANSACTION_ARCHITECTURE.md
+// ("Compatibilité legacy"). Property n'a volontairement PAS d'équivalent pour
+// les champs 100% nouveaux (furnished, chargesIncluded, minimumLeaseMonths…).
+const LEGACY_RENTAL_FALLBACK_FIELDS = ['cautionMultiplicateur', 'profilsLocataireRecherches', 'documentsRequis'];
+
+/**
+ * Priorité explicite au chargement d'édition : RentalManagement (si
+ * réellement activé/curaté) → Property legacy → valeur par défaut du schéma
+ * RentalManagement (déjà appliquée par Mongoose à l'hydratation). Un
+ * RentalManagement `managementActivated: false` (créé par le simple flux
+ * d'annonce, jamais retouché) n'a que des valeurs par défaut pour ces champs
+ * — ne doit jamais masquer une vraie valeur historique saisie sur Property.
+ */
+function applyLegacyRentalFallback(rentalObj, property, rentalDoc) {
+  if (rentalDoc.managementActivated) return rentalObj; // dossier réellement activé : RentalManagement fait foi
+  LEGACY_RENTAL_FALLBACK_FIELDS.forEach((field) => {
+    const legacyValue = property[field];
+    const hasLegacyValue = Array.isArray(legacyValue) ? legacyValue.length > 0 : legacyValue !== undefined && legacyValue !== null;
+    if (hasLegacyValue) rentalObj[field] = legacyValue;
+  });
+  return rentalObj;
+}
+
+function serializeRentalPublic(rental) {
+  const {
+    furnished, chargesIncluded, minimumLeaseMonths, availableFrom,
+    petsAllowed, rentalConditions,
+  } = rental.toObject ? rental.toObject() : rental;
+  return { furnished, chargesIncluded, minimumLeaseMonths, availableFrom, petsAllowed, rentalConditions };
+}
+
+// ============================================================
+// 🛠️ UTILITAIRES
+// ============================================================
+
+/**
+ * Upload tous les fichiers en mémoire (multer.memoryStorage) vers Cloudinary.
+ * ✅ OPTIMISATION IMAGES :
+ *   - quality:'auto'      → Cloudinary choisit la compression optimale
+ *   - fetch_format:'auto' → WebP si le navigateur le supporte, sinon JPEG
+ *   - width:1200          → redimensionne si l'image dépasse 1200px
+ *   - crop:'limit'        → ne redimensionne PAS si déjà < 1200px
+ *
+ * Résultat : une photo de 3 Mo devient ~150-300 Ko selon le contenu.
+ * Économie estimée par PageSpeed : 101 Ko sur la page d'accueil.
+ */
+const uploadFilesToCloudinary = async (files = [], folder = 'altitude-vision/properties') => {
+  if (!files || files.length === 0) return [];
+  const uploads = await Promise.all(
+    files.map(file =>
+      uploadToCloudinary(file.buffer, {
+        folder,
+        resource_type: 'image',
+        quality:        'auto',   // ✅ compression intelligente
+        fetch_format:   'auto',   // ✅ WebP si supporté par le navigateur
+        width:          1200,     // ✅ largeur max en pixels
+        crop:           'limit',  // ✅ ne redimensionne pas les petites images
+      })
+    )
+  );
+  return uploads.map(result => result.secure_url).filter(Boolean);
 };
 
-// @desc    Récupérer un bien par son ID
-// @route   GET /api/properties/:id
-// @access  Public
-const getPropertyById = async (req, res, next) => {
-    try {
-        const property = await Property.findById(req.params.id).populate('owner', 'name email');
-
-        if (property) {
-            res.json(property);
-        } else {
-            res.status(404);
-            throw new Error('Bien immobilier non trouvé');
-        }
-    } catch (error) {
-        next(error);
-    }
-};
-
-// @desc    Créer un nouveau bien
-// @route   POST /api/properties
-// @access  Privé (utilisateurs connectés)
-const createProperty = async (req, res, next) => {
-    const { title, description, price, address, district, status } = req.body;
-
-    try {
-        const property = new Property({
-            owner: req.user._id, // L'ID de l'utilisateur connecté
-            title,
-            description,
-            price,
-            address,
-            district,
-            status,
-            images: [req.file.path] // Chemin du fichier uploadé par multer
-        });
-
-        const createdProperty = await property.save();
-        res.status(201).json(createdProperty);
-    } catch (error) {
-        next(error);
-    }
-};
-
-// @desc    Mettre à jour un bien
-// @route   PUT /api/properties/:id
-// @access  Privé (Propriétaire ou Admin)
-const updateProperty = async (req, res, next) => {
-  try {
-    const property = await Property.findById(req.params.id);
-
-    if (!property) {
-      res.status(404);
-      throw new Error('Bien non trouvé');
-    }
-
-    // Vérification : l'utilisateur est-il le propriétaire ou un admin ?
-    if (property.owner.toString() !== req.user._id.toString() && req.user.role !== 'Admin') {
-      res.status(401);
-      throw new Error('Action non autorisée');
-    }
-
-    // Mettre à jour les champs fournis dans la requête
-    property.title = req.body.title || property.title;
-    property.description = req.body.description || property.description;
-    property.price = req.body.price || property.price;
-    property.address = req.body.address || property.address;
-    property.district = req.body.district || property.district;
-    property.status = req.body.status || property.status;
-
-    const updatedProperty = await property.save();
-    res.json(updatedProperty);
-
-  } catch (error) {
-    next(error);
+/**
+ * Nettoie le champ amenities (tableau ou string)
+ */
+const parseAmenities = (amenities) => {
+  if (Array.isArray(amenities)) {
+    return amenities.map(a => (typeof a === 'string' ? a.trim() : a)).filter(Boolean);
   }
-};
-
-// @desc    Supprimer un bien
-// @route   DELETE /api/properties/:id
-// @access  Privé (Propriétaire ou Admin)
-const deleteProperty = async (req, res, next) => {
-  try {
-    const property = await Property.findById(req.params.id);
-
-    if (!property) {
-      res.status(404);
-      throw new Error('Bien non trouvé');
+  if (typeof amenities === 'string') {
+    try {
+      const parsed = JSON.parse(amenities);
+      if (Array.isArray(parsed)) {
+        return parsed.map(a => (typeof a === 'string' ? a.trim() : a)).filter(Boolean);
+      }
+    } catch (e) {
+      return amenities.split(',').map(a => a.trim()).filter(Boolean);
     }
-    
-    // Même vérification d'autorisation
-    if (property.owner.toString() !== req.user._id.toString() && req.user.role !== 'Admin') {
-      res.status(401);
-      throw new Error('Action non autorisée');
-    }
-
-    await property.remove();
-    res.json({ message: 'Bien immobilier supprimé' });
-
-  } catch (error) {
-    next(error);
   }
+  return [];
 };
 
-// @desc    (Admin) Récupérer TOUS les biens, publiés ou non
-// @route   GET /api/properties/admin/all
-// @access  Privé/Admin
-const getAllPropertiesForAdmin = async (req, res, next) => {
+const parseStringArray = (value) => {
+  if (Array.isArray(value)) {
+    return value.map(item => (typeof item === 'string' ? item.trim() : item)).filter(Boolean);
+  }
+  if (typeof value === 'string') {
     try {
-        const properties = await Property.find({}).populate('owner', 'name');
-        res.json(properties);
-    } catch (error) {
-        next(error);
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) {
+        return parsed.map(item => (typeof item === 'string' ? item.trim() : item)).filter(Boolean);
+      }
+    } catch (e) {
+      return value.split(',').map(item => item.trim()).filter(Boolean);
     }
+    return value.trim() ? [value.trim()] : [];
+  }
+  return [];
 };
 
-// @desc    (Admin) Approuver un bien pour le publier
-// @route   PUT /api/properties/:id/approve
-// @access  Privé/Admin
-const approveProperty = async (req, res, next) => {
+const parseNonNegativeAmount = (value, fallback) => {
+  if (value === undefined || value === null || value === '') return fallback;
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount >= 0 ? amount : null;
+};
+
+/**
+ * Convertit vers un nombre fini, ou lève une erreur 422 explicite si la
+ * valeur fournie n'est pas vide mais n'est pas un nombre valide — jamais de
+ * NaN silencieux propagé jusqu'au schéma Mongoose. Une valeur vide/absente
+ * retourne `undefined` (champ non fourni). Partagé par
+ * accommodationController.js, salePropertyController.js et
+ * rentalPropertyController.js (Sprint A).
+ */
+const parseNumericField = (value, label) => {
+  if (value === undefined || value === null || value === '') return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    const err = new Error(`${label} doit être un nombre valide.`);
+    err.statusCode = 422;
+    throw err;
+  }
+  return n;
+};
+
+/**
+ * Reconstruit l'adresse à partir du body — supporte à la fois un champ
+ * `address` JSON (string ou objet déjà parsé) et les champs à plat
+ * `address[street]`, `address[arrondissement]`… (FormData multipart).
+ * Extrait de createProperty pour être réutilisable (ex : création admin
+ * d'un hébergement complet — voir accommodationController.createFull).
+ */
+const parseAddress = (req) => {
+  const { address } = req.body;
+  let addressData = {};
+  if (typeof address === 'string') {
+    try { addressData = JSON.parse(address); }
+    catch (e) { addressData = address || {}; }
+  } else {
+    addressData = address || {};
+  }
+  return {
+    arrondissement: addressData.arrondissement || req.body['address[arrondissement]'],
+    neighborhood:   addressData.neighborhood || req.body['address[neighborhood]'],
+    street:         addressData.street || req.body['address[street]'],
+    city:           addressData.city || req.body['address[city]'] || 'Brazzaville',
+  };
+};
+
+/**
+ * Parse le champ `location` (GeoJSON, string ou objet) — retourne `undefined`
+ * si absent/invalide plutôt que de faire planter la création.
+ */
+const parseGeoLocation = (location) => {
+  if (!location) return undefined;
+  if (typeof location === 'string') {
+    try { return JSON.parse(location); } catch (e) { return undefined; }
+  }
+  return location;
+};
+
+/**
+ * Construit le payload Property commun à tous les flux de création admin
+ * complète (hébergement, vente, location — voir accommodationController.js,
+ * salePropertyController.js, rentalPropertyController.js). `status` est
+ * TOUJOURS fourni par l'appelant, jamais lu depuis `req.body` — le choix
+ * métier (via l'endpoint appelé) détermine le statut, jamais un champ
+ * technique du formulaire (Sprint A, séparation Vente/Location/Hébergement).
+ */
+async function buildBasePropertyData(req, ownerId, status) {
+  const {
+    title, description, price, pole, availability, type,
+    surface, bedrooms, bathrooms, amenities,
+    livingRooms, kitchens, constructionType,
+    location, honoraires, fraisVisite, longitude, latitude,
+  } = req.body;
+
+  const parsedHonoraires = parseNonNegativeAmount(honoraires, null);
+  const parsedFraisVisite = parseNonNegativeAmount(fraisVisite, 0);
+  if ((honoraires !== undefined && honoraires !== '' && parsedHonoraires === null)
+    || (fraisVisite !== undefined && fraisVisite !== '' && parsedFraisVisite === null)) {
+    const err = new Error('Les honoraires et frais de visite doivent être des montants positifs ou nuls.');
+    err.statusCode = 422;
+    throw err;
+  }
+
+  const imagePaths = await uploadFilesToCloudinary(req.files);
+
+  return {
+    owner: ownerId,
+    title,
+    description,
+    price: parseFloat(price),
+    honoraires: parsedHonoraires,
+    fraisVisite: parsedFraisVisite,
+    pole: pole || 'Altimmo',
+    status,
+    availability: availability || 'Disponible',
+    type,
+    address: parseAddress(req),
+    surface: parseFloat(surface),
+    bedrooms: parseInt(bedrooms || 0),
+    bathrooms: parseInt(bathrooms || 0),
+    livingRooms: parseInt(livingRooms || 0),
+    kitchens: parseInt(kitchens || 0),
+    constructionType,
+    amenities: parseAmenities(amenities),
+    longitude,
+    latitude,
+    location: parseGeoLocation(location),
+    images: imagePaths,
+    statusAdmin: 'En attente',
+  };
+}
+
+// ============================================================
+// 🎮 CONTRÔLEURS PRINCIPAUX
+// ============================================================
+
+/**
+ * @description Créer un bien immobilier
+ * @route POST /api/properties
+ */
+const createProperty = asyncHandler(async (req, res, next) => {
+  logger.info('--- 🆕 Création de propriété ---');
+
+  // 1. Upload des images vers Cloudinary (avec optimisation WebP)
+  const imagePaths = await uploadFilesToCloudinary(req.files);
+  logger.info('📸 Images Cloudinary:', imagePaths);
+
+  // 2. Préparation des données
+  const {
+    title, description, price, pole, status, availability, type,
+    surface, bedrooms, bathrooms, amenities,
+    livingRooms, kitchens, constructionType, cautionMultiplicateur,
+    profilsLocataireRecherches, documentsRequis,
+    location, honoraires, fraisVisite
+  } = req.body;
+
+  const parsedHonoraires = parseNonNegativeAmount(honoraires, null);
+  const parsedFraisVisite = parseNonNegativeAmount(fraisVisite, 0);
+  if ((honoraires !== undefined && honoraires !== '' && parsedHonoraires === null)
+    || (fraisVisite !== undefined && fraisVisite !== '' && parsedFraisVisite === null)) {
+    res.status(400);
+    throw new Error('Les honoraires et frais de visite doivent être des montants positifs ou nuls.');
+  }
+
+  // 3. Parsing de l'adresse
+  const finalAddress = parseAddress(req);
+
+  // 4. Parsing de la Location (GeoJSON)
+  const finalLocation = parseGeoLocation(location);
+  const { longitude, latitude } = req.body;
+
+  // 5. Création en base
+  const newProperty = await Property.create({
+    owner:           req.user.id,
+    title,
+    description,
+    price:           parseFloat(price),
+    honoraires:      parsedHonoraires,
+    fraisVisite:     parsedFraisVisite,
+    pole,
+    status,
+    availability,
+    type,
+    address:         finalAddress,
+    surface:         parseFloat(surface),
+    bedrooms:        parseInt(bedrooms    || 0),
+    bathrooms:       parseInt(bathrooms   || 0),
+    livingRooms:     parseInt(livingRooms || 0),
+    kitchens:        parseInt(kitchens    || 0),
+    constructionType,
+    cautionMultiplicateur: cautionMultiplicateur !== undefined ? parseFloat(cautionMultiplicateur) : 2,
+    profilsLocataireRecherches: parseStringArray(profilsLocataireRecherches),
+    documentsRequis: parseStringArray(documentsRequis),
+    amenities:       parseAmenities(amenities),
+    longitude,
+    latitude,
+    location:        finalLocation,
+    images:          imagePaths,
+    statusAdmin:     'En attente'
+  });
+
+  logger.success('✅ Propriété créée :', newProperty._id);
+
+  res.status(201).json({
+    status: 'success',
+    data: { property: newProperty },
+  });
+
+  logAction({
+    action: 'Bien immobilier ajouté',
+    description: `"${newProperty.title}" (${newProperty.type || ''}) ajouté dans Altimmo`,
+    module: 'Altimmo',
+    typeAction: 'CRÉATION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(newProperty._id), type: 'Property', nom: newProperty.title },
+    req,
+  });
+});
+
+/**
+ * Cœur de la recherche publique de biens (Vente/Location/Tous — jamais Hébergement seul avec
+ * catégorie réelle, voir `accommodationSearchService.searchPublicAccommodations` pour ça).
+ * Extrait de `getAllProperties` pour être réutilisé par le endpoint unifié
+ * `GET /api/altimmo/search` (`altimmoSearchController.js`) sans dupliquer la logique de filtre
+ * (audit filtrage Altimmo, correctif architecture du 2026-07-25).
+ *
+ * @returns {Promise<{properties: object[], total: number}>}
+ */
+async function runPropertySearch({ query, isAdmin }) {
+  const workingQuery = { ...query };
+
+  // ── 1. Filtre de base passé directement à Property.find() ───────────────
+  //    Ces champs NE passent PAS par APIFeatures.filter() (JSON.stringify
+  //    détruit les objets RegExp et les opérateurs $-préfixés non-standards).
+  const baseFilter = { availability: 'Disponible' };
+  if (!isAdmin) {
+    baseFilter.statusAdmin = 'Validée';
+    baseFilter.pole        = 'Altimmo';
+  }
+
+  // ── 2. Nomenclature canonique (offerType/propertyType/city/arrondissement/minPrice/
+  //    maxPrice) + alias legacy (status/transaction/listingType, type, ville, price[gte/lte])
+  //    → filtre Mongo sûr (regex ancrée/échappée pour city/arrondissement), voir
+  //    propertyFilterService.js. Le reste (search, sort, page, limit, fields, et tout
+  //    passthrough) continue d'être géré par APIFeatures exactement comme avant.
+  delete workingQuery.statusAdmin;
+  delete workingQuery.availability;
+  delete workingQuery.pole;
+  // `accommodationType` n'a aucun sens sur Property (catégorie propre à Accommodation) —
+  // silencieusement ignoré ici si un client le fournit avec offerType=vente/location/tous.
+  delete workingQuery.accommodationType;
+  const { mongoFilter, remainingQuery } = buildPropertyMongoFilter(workingQuery);
+  Object.assign(baseFilter, mongoFilter);
+
+  const countFeatures = new APIFeatures(Property.find(baseFilter), { ...remainingQuery }).filter();
+
+  const features = new APIFeatures(Property.find(baseFilter), remainingQuery)
+    .filter()
+    .sort()
+    .limitFields()
+    .paginate();
+
+  let [properties, total] = await Promise.all([
+    features.query,
+    countFeatures.query.countDocuments(),
+  ]);
+
+  // Hébergement (cas `offerType` absent/'tous', mélangé avec Vente/Location) : filtre
+  // post-fetch — un hébergement non publié (Accommodation absente ou publicationStatus ≠
+  // 'publie') n'apparaît jamais dans le listing public, même si Property est déjà
+  // 'Validée'/'Disponible'.
+  //
+  // ⚠️ LIMITATION CONNUE (Sprint 2, TODO Sprint 3) — deux effets de bord :
+  //   1. `total` (countDocuments, ligne ~243) compte TOUS les Property
+  //      correspondant aux filtres, y compris les hébergements non publiés
+  //      qui seront retirés juste après → `total` peut être légèrement
+  //      surestimé pour une recherche qui inclut des hébergements.
+  //   2. Ce filtre s'applique APRÈS skip/limit (pagination Mongo), donc une
+  //      page peut légitimement contenir moins de `limit` résultats si elle
+  //      incluait des hébergements non publiés avant filtrage.
+  //   Aucun impact sur Vente/Location : l'exclusion ne s'applique jamais à
+  //   ces statuts (vérifié par la suite de tests existante, inchangée).
+  //   Correction non appliquée ce sprint : la réécrire proprement nécessite
+  //   soit une agrégation $lookup Property↔Accommodation, soit de dupliquer
+  //   la logique de filtre() d'APIFeatures pour précalculer l'exclusion
+  //   AVANT paginate() — dans les deux cas un risque de régression sur un
+  //   endpoint public que le périmètre du Sprint 2 ne justifie pas. À
+  //   traiter au Sprint 3 si le volume d'hébergements le justifie. Note
+  //   (2026-07-25) : `offerType=hebergement` seul passe désormais par
+  //   `accommodationSearchService.searchPublicAccommodations` (pagination
+  //   correcte, post-filtre) — cette limitation ne concerne plus que le cas
+  //   `offerType` absent/'tous' mélangeant Vente/Location/Hébergement.
+  if (!isAdmin) {
+    const hebergementIds = properties.filter((p) => p.status === 'hebergement').map((p) => p._id);
+    if (hebergementIds.length > 0) {
+      const published = await Accommodation.find({
+        property: { $in: hebergementIds }, publicationStatus: 'publie',
+      }).select('property').lean();
+      const publishedSet = new Set(published.map((a) => String(a.property)));
+      properties = properties.filter((p) => p.status !== 'hebergement' || publishedSet.has(String(p._id)));
+    }
+  }
+
+  logger.info(`📦 [runPropertySearch] total=${total} results=${properties.length} baseFilter=${JSON.stringify(Object.keys(baseFilter))}`);
+
+  return { properties, total };
+}
+
+/**
+ * @description Obtenir tous les biens (Public)
+ * @route GET /api/properties
+ */
+const getAllProperties = asyncHandler(async (req, res) => {
+  const isAdmin = req.user && req.user.role === 'Admin';
+  const { properties, total } = await runPropertySearch({ query: req.query, isAdmin });
+
+  res.status(200).json({
+    status:  'success',
+    results: properties.length,
+    total,
+    data: { properties, total },
+  });
+});
+
+/**
+ * @description Obtenir les biens en attente (ADMIN)
+ * @route GET /api/properties/status/pending
+ */
+const getPendingProperties = asyncHandler(async (req, res) => {
+  logger.info('📡 [Admin] Récupération des annonces en attente...');
+
+  const properties = await Property.find({ statusAdmin: 'En attente' })
+    .populate('owner', 'name email photo role phone')
+    .sort('-createdAt');
+
+  logger.success('✅', properties.length, 'annonces en attente.');
+
+  res.status(200).json({
+    status: 'success',
+    results: properties.length,
+    data: { properties },
+  });
+});
+
+const getPendingPropertiesCount = asyncHandler(async (_req, res) => {
+  const unreadCount = await Property.countDocuments({ statusAdmin: 'En attente' });
+  res.status(200).json({ status: 'success', data: { unreadCount } });
+});
+
+/**
+ * @description Middleware pour les dernières propriétés
+ */
+const getLatestProperties = (req, res, next) => {
+  req.query.limit = '5';
+  req.query.sort  = '-createdAt';
+  // Pas de `req.query.statusAdmin` ici : `getAllProperties` l'impose déjà lui-même pour tout
+  // non-admin (baseFilter.statusAdmin) et le retire systématiquement de req.query — une
+  // affectation ici était sans effet et trompeuse (audit filtrage Altimmo).
+  next();
+};
+
+/**
+ * @description Obtenir un bien par ID
+ * @route GET /api/properties/:id
+ */
+const getProperty = asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    res.status(400);
+    throw new Error('Identifiant de bien invalide.');
+  }
+  const property = await Property.findByIdAndUpdate(
+    req.params.id,
+    { $inc: { views: 1 } },
+    { new: true }
+  ).populate('owner', 'name photo');
+
+  if (!property) {
+    res.status(404);
+    throw new Error('Bien immobilier non trouvé.');
+  }
+
+  const isAdmin = req.user && req.user.role === 'Admin';
+  const isOwner = req.user && property.owner &&
+    property.owner._id.toString() === req.user.id.toString();
+
+  if (property.statusAdmin !== 'Validée' && !isAdmin && !isOwner) {
+    res.status(403);
+    throw new Error('Cette propriété est en attente de validation.');
+  }
+
+  // Hébergement : gate additionnel — voir accommodationService.isPubliclyVisible.
+  // Vente/Location ne passent jamais par cette branche, comportement inchangé.
+  let accommodation = null;
+  if (property.status === 'hebergement') {
+    accommodation = await Accommodation.findOne({ property: property._id });
+    if (!isAdmin && !isOwner && !isPubliclyVisible(property, accommodation)) {
+      res.status(403);
+      throw new Error("Cet hébergement est en attente de validation.");
+    }
+  }
+
+  // Sprint A : fiches Vente/Location embarquées pour le préremplissage
+  // d'édition côté dashboard admin (SalePropertyForm/RentalPropertyForm) —
+  // aucun gate de visibilité additionnel (déjà couvert par statusAdmin
+  // ci-dessus, comme pour Vente/Location avant ce sprint).
+  let sale = null;
+  let rental = null;
+  if (property.status === 'vente') {
+    sale = await SaleManagement.findOne({ property: property._id });
+  } else if (property.status === 'location') {
+    rental = await RentalManagement.findOne({ property: property._id });
+  }
+
+  const responseProperty = property.toObject();
+  if (!isAdmin && !isOwner) {
+    delete responseProperty.documents;
+    delete responseProperty.latitude;
+    delete responseProperty.longitude;
+    delete responseProperty.location;
+    if (responseProperty.address) delete responseProperty.address.street;
+    if (responseProperty.owner) {
+      responseProperty.owner = {
+        _id: responseProperty.owner._id,
+        name: responseProperty.owner.name || 'Propriétaire vérifié',
+        photo: responseProperty.owner.photo || '',
+      };
+    }
+  }
+
+  if (accommodation) {
+    const rates = await RatePlan.find({ accommodation: accommodation._id, active: true });
+    responseProperty.accommodation = { ...accommodation.toObject(), rates };
+  }
+  // Document complet réservé au staff/propriétaire (préremplissage édition
+  // dashboard) — projection restreinte sinon, quel que soit le statut de
+  // modération (cette route est publique via `optionalAuth`).
+  if (sale) responseProperty.sale = (isAdmin || isOwner) ? sale.toObject() : serializeSalePublic(sale);
+  if (rental) {
+    responseProperty.rental = (isAdmin || isOwner)
+      ? applyLegacyRentalFallback(rental.toObject(), property, rental)
+      : serializeRentalPublic(rental);
+  }
+
+  res.status(200).json({
+    status: 'success',
+    data: { property: responseProperty },
+  });
+});
+
+/**
+ * @description Liker / unliker un bien (toggle)
+ * @route POST /api/properties/:id/like
+ */
+const toggleLike = asyncHandler(async (req, res) => {
+  const property = await Property.findById(req.params.id);
+  if (!property) { res.status(404); throw new Error('Bien introuvable.'); }
+
+  const userId  = req.user._id;
+  const hasLiked = property.likes.some(id => id.toString() === userId.toString());
+  const update  = hasLiked
+    ? { $pull: { likes: userId } }
+    : { $addToSet: { likes: userId } };
+
+  const updated = await Property.findByIdAndUpdate(req.params.id, update, { new: true });
+  res.status(200).json({
+    status:  'success',
+    liked:   !hasLiked,
+    likes:   updated.likes.length,
+  });
+});
+
+/**
+ * @description Incrémenter le compteur de partages
+ * @route POST /api/properties/:id/share
+ */
+const incrementShare = asyncHandler(async (req, res) => {
+  const updated = await Property.findByIdAndUpdate(
+    req.params.id,
+    { $inc: { shares: 1 } },
+    { new: true }
+  );
+  if (!updated) { res.status(404); throw new Error('Bien introuvable.'); }
+  res.status(200).json({ status: 'success', shares: updated.shares });
+});
+
+/**
+ * @description Laisser un avis (commentaire) sur un bien
+ * @route POST /api/properties/:id/reviews
+ */
+const addPropertyReview = asyncHandler(async (req, res) => {
+  const { comment, rating } = req.body;
+  if (!comment || !comment.trim()) {
+    res.status(400);
+    throw new Error('Un commentaire est requis.');
+  }
+
+  const property = await Property.findById(req.params.id);
+  if (!property) { res.status(404); throw new Error('Bien introuvable.'); }
+
+  property.reviews.push({
+    user: req.user._id,
+    comment: comment.trim(),
+    rating: rating || 5,
+  });
+  await property.save();
+  await property.populate('reviews.user', 'name photo');
+
+  res.status(201).json({
+    status: 'success',
+    data: { reviews: property.reviews },
+  });
+});
+
+/**
+ * @description Obtenir les biens de l'utilisateur connecté
+ * @route GET /api/properties/my-properties
+ */
+const getMyProperties = asyncHandler(async (req, res) => {
+  const properties = await Property.find({ owner: req.user.id }).sort('-createdAt');
+
+  res.status(200).json({
+    status: 'success',
+    results: properties.length,
+    data: { properties },
+  });
+});
+
+/**
+ * @description Mettre à jour une propriété
+ * @route PUT /api/properties/:id
+ */
+const updateProperty = asyncHandler(async (req, res) => {
+  const property = await Property.findById(req.params.id);
+
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  const isAdmin = req.user.role === 'Admin';
+  const isOwner = property.owner && property.owner.toString() === req.user.id.toString();
+
+  if (!isAdmin && !isOwner) {
+    res.status(403);
+    throw new Error('Vous ne pouvez modifier que vos propres biens.');
+  }
+
+  // Champs interdits à la modification directe
+  const excludedFields = ['_id', 'owner', 'createdAt', 'reviewedAt', 'images'];
+  const updateData = { ...req.body };
+  excludedFields.forEach(field => delete updateData[field]);
+  delete updateData.statusAdmin; // toujours exclu du body
+
+  if (updateData.honoraires !== undefined) {
+    const amount = parseNonNegativeAmount(updateData.honoraires, null);
+    if (updateData.honoraires !== '' && amount === null) {
+      res.status(400);
+      throw new Error('Les honoraires doivent être un montant positif ou nul.');
+    }
+    updateData.honoraires = amount;
+  }
+  if (updateData.fraisVisite !== undefined) {
+    const amount = parseNonNegativeAmount(updateData.fraisVisite, 0);
+    if (updateData.fraisVisite !== '' && amount === null) {
+      res.status(400);
+      throw new Error('Les frais de visite doivent être un montant positif ou nul.');
+    }
+    updateData.fraisVisite = amount;
+  }
+  // Un propriétaire qui modifie son bien repasse en modération
+  if (!isAdmin) {
+    updateData.statusAdmin = 'En attente';
+  }
+
+  // 1. Upload des nouvelles images vers Cloudinary (avec optimisation WebP)
+  const newImages = await uploadFilesToCloudinary(req.files);
+  logger.info('📸 Nouvelles images Cloudinary:', newImages);
+
+  // 2. Récupérer les images existantes envoyées par le frontend
+  let existingImages = req.body.existingImages || [];
+  if (typeof existingImages === 'string') {
+    try { existingImages = JSON.parse(existingImages); }
+    catch (e) { existingImages = [existingImages]; }
+  }
+  if (!Array.isArray(existingImages)) existingImages = [];
+
+  // 3. Combiner images existantes + nouvelles
+  if (newImages.length > 0 || existingImages.length > 0) {
+    updateData.images = [...existingImages, ...newImages];
+  }
+
+  // 4. Parsing Adresse
+  if (typeof updateData.address === 'string') {
+    try { updateData.address = JSON.parse(updateData.address); }
+    catch (e) { delete updateData.address; }
+  }
+
+  const addressFromFields = {
+    street: req.body['address[street]'],
+    neighborhood: req.body['address[neighborhood]'],
+    arrondissement: req.body['address[arrondissement]'],
+    city: req.body['address[city]'],
+  };
+  const hasAddressFromFields = Object.values(addressFromFields).some(value => value !== undefined);
+
+  if (hasAddressFromFields) {
+    updateData.address = {
+      ...(updateData.address || {}),
+      ...Object.fromEntries(Object.entries(addressFromFields).filter(([, value]) => value !== undefined)),
+    };
+    delete updateData['address[street]'];
+    delete updateData['address[neighborhood]'];
+    delete updateData['address[arrondissement]'];
+    delete updateData['address[city]'];
+  }
+
+  if (updateData.amenities !== undefined) {
+    updateData.amenities = parseAmenities(updateData.amenities);
+  }
+
+  if (updateData.profilsLocataireRecherches !== undefined) {
+    updateData.profilsLocataireRecherches = parseStringArray(updateData.profilsLocataireRecherches);
+  }
+
+  if (updateData.documentsRequis !== undefined) {
+    updateData.documentsRequis = parseStringArray(updateData.documentsRequis);
+  }
+
+  if (updateData.cautionMultiplicateur !== undefined) {
+    updateData.cautionMultiplicateur = parseFloat(updateData.cautionMultiplicateur);
+  }
+
+  // 5. Parsing Location (GPS)
+  if (updateData.longitude && updateData.latitude) {
+    updateData.location = {
+      type:        'Point',
+      coordinates: [parseFloat(updateData.longitude), parseFloat(updateData.latitude)]
+    };
+  }
+
+  const updatedProperty = await Property.findByIdAndUpdate(
+    req.params.id,
+    updateData,
+    { new: true, runValidators: true }
+  );
+
+  res.status(200).json({
+    status: 'success',
+    data: { property: updatedProperty },
+  });
+
+  logAction({
+    action: 'Bien immobilier modifié',
+    description: `Bien "${updatedProperty?.title}" mis à jour`,
+    module: 'Altimmo',
+    typeAction: 'MODIFICATION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(req.params.id), type: 'Property', nom: updatedProperty?.title },
+    req,
+  });
+});
+
+/**
+ * @description Valider ou Rejeter une propriété (ADMIN)
+ * @route PATCH /api/properties/:id/:action
+ */
+const updatePropertyStatus = asyncHandler(async (req, res) => {
+  const { id, action } = req.params;
+  let newStatusAdmin;
+
+  if (action === 'validate')    newStatusAdmin = 'Validée';
+  else if (action === 'reject') newStatusAdmin = 'Rejetée';
+  else {
+    res.status(400);
+    throw new Error('Action invalide (validate ou reject attendu).');
+  }
+
+  const updatedProperty = await Property.findByIdAndUpdate(
+    id,
+    { statusAdmin: newStatusAdmin, reviewedAt: Date.now() },
+    { new: true }
+  );
+
+  if (!updatedProperty) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  res.status(200).json({
+    status: 'success',
+    message: `Propriété ${newStatusAdmin.toLowerCase()}.`,
+    data: { property: updatedProperty },
+  });
+
+  // Notifie le propriétaire du bien de la décision de modération
+  if (updatedProperty.owner) {
+    if (newStatusAdmin === 'Validée') {
+      notify({ recipient: updatedProperty.owner,
+        type:  'bien_valide',
+        title: '✅ Bien validé',
+        body:  `"${updatedProperty.title}" est maintenant visible sur la plateforme.`,
+        data:  { propertyId: updatedProperty._id.toString(), screen: 'Annonces' },
+      }).catch(() => {});
+    } else if (newStatusAdmin === 'Rejetée') {
+      notify({ recipient: updatedProperty.owner,
+        type:  'bien_rejete',
+        title: '❌ Bien non validé',
+        body:  `"${updatedProperty.title}" n'a pas été validé. Contactez-nous.`,
+        data:  { propertyId: updatedProperty._id.toString(), screen: 'Profil' },
+      }).catch(() => {});
+    }
+  }
+
+  // Broadcast "nouveau bien publié" à tous les utilisateurs actifs
+  if (newStatusAdmin === 'Validée') {
     try {
-        const property = await Property.findById(req.params.id);
+      const allUsers = await User.find({
+        status: { $nin: ['Suspendu', 'Banni'] },
+      }).select('_id').lean();
 
-        if (property) {
-            property.isPublished = true;
-            const updatedProperty = await property.save();
-            res.json(updatedProperty);
-        } else {
-            res.status(404);
-            throw new Error('Bien non trouvé');
-        }
-    } catch (error) {
-        next(error);
+      const propertyTitle = updatedProperty.title || 'Nouveau bien disponible';
+      const ville = updatedProperty.address?.city || '';
+      const prix  = updatedProperty.price
+        ? `${updatedProperty.price.toLocaleString('fr-FR')} FCFA`
+        : '';
+
+      notifyMany(
+        allUsers.map(u => u._id),
+        {
+          type:  'new_property',
+          title: '🏠 Nouveau bien disponible !',
+          body:  [propertyTitle, ville, prix].filter(Boolean).join(' · '),
+          data:  { screen: 'DetailAnnonce', params: { id: updatedProperty._id.toString() } },
+        },
+      ).catch(() => {});
+    } catch (err) {
+      logger.error('❌ [notify] Broadcast new_property échoué:', err.message);
     }
-};
+  }
 
-// Exporter toutes les fonctions pour les utiliser dans les routes
-module.exports = { 
-  getProperties, 
-  getPropertyById,
-  createProperty, 
-  updateProperty, 
+  logAction({
+    action: action === 'validate' ? 'Bien validé' : 'Bien rejeté',
+    description: `Bien "${updatedProperty.title}" ${newStatusAdmin.toLowerCase()} par l'admin`,
+    module: 'Altimmo',
+    typeAction: action === 'validate' ? 'VALIDATION' : 'REJET',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(id), type: 'Property', nom: updatedProperty.title },
+    req,
+  });
+});
+
+/**
+ * @description Supprimer une propriété
+ * @route DELETE /api/properties/:id
+ */
+const deleteProperty = asyncHandler(async (req, res) => {
+  const property = await Property.findById(req.params.id);
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  const isAdmin = req.user.role === 'Admin';
+  const isOwner = property.owner && property.owner.toString() === req.user.id.toString();
+
+  if (!isAdmin && !isOwner) {
+    res.status(403);
+    throw new Error('Vous ne pouvez supprimer que vos propres biens.');
+  }
+
+  await Property.findByIdAndDelete(req.params.id);
+  res.status(204).json({ status: 'success', data: null });
+
+  logAction({
+    action: 'Bien immobilier supprimé',
+    description: `Bien "${property.title}" supprimé`,
+    module: 'Altimmo',
+    typeAction: 'SUPPRESSION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(property._id), type: 'Property', nom: property.title },
+    req,
+  });
+});
+
+/**
+ * @description Supprimer une propriété (Admin)
+ * @route DELETE /api/properties/admin/:id
+ */
+const adminDeleteProperty = asyncHandler(async (req, res) => {
+  const property = await Property.findByIdAndDelete(req.params.id);
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+  res.status(204).json({ status: 'success', data: null });
+
+  logAction({
+    action: 'Bien supprimé (admin)',
+    description: `Bien "${property.title}" supprimé par un administrateur`,
+    module: 'Altimmo',
+    typeAction: 'SUPPRESSION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(property._id), type: 'Property', nom: property.title },
+    req,
+  });
+});
+
+/**
+ * @description Marquer / démarquer un bien comme recommandé (Admin)
+ * @route PATCH /api/properties/:id/recommande
+ */
+const setRecommande = asyncHandler(async (req, res) => {
+  const property = await Property.findByIdAndUpdate(
+    req.params.id,
+    { recommande: !!req.body.recommande },
+    { new: true, runValidators: true }
+  );
+
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  res.status(200).json({
+    status: 'success',
+    data: { property },
+  });
+});
+
+/**
+ * @description Liste des biens recommandés (validés uniquement)
+ * @route GET /api/properties/recommended
+ */
+const getRecommendedProperties = asyncHandler(async (req, res) => {
+  // `pole: 'Altimmo'` — cohérent avec `getAllProperties` (audit filtrage Altimmo) : sans ce
+  // filtre, un bien MilaEvents/Altcom marqué `recommande:true` pourrait apparaître sur les
+  // pages de recommandation Altimmo.
+  const publicFilter = { statusAdmin: 'Validée', availability: 'Disponible', pole: 'Altimmo' };
+
+  let properties = await Property.find({
+    ...publicFilter,
+    recommande: true,
+  })
+    .sort('-updatedAt')
+    .limit(10);
+
+  // Fallback : si aucun bien n'est marqué recommandé par l'admin,
+  // affiche automatiquement les 10 biens les plus chers
+  let isFallback = false;
+  if (properties.length === 0) {
+    properties = await Property.find(publicFilter)
+      .sort('-price')
+      .limit(10);
+    isFallback = true;
+  }
+
+  res.status(200).json({
+    status: 'success',
+    results: properties.length,
+    data: { properties, isFallback },
+  });
+});
+
+// ============================================================
+// 📤 EXPORTS
+// ============================================================
+module.exports = {
+  createProperty,
+  getAllProperties,
+  runPropertySearch,
+  getPendingProperties,
+  getPendingPropertiesCount,
+  getLatestProperties,
+  getProperty,
+  getMyProperties,
+  updateProperty,
+  updatePropertyStatus,
   deleteProperty,
-  getAllPropertiesForAdmin,
-  approveProperty
+  adminDeleteProperty,
+  setRecommande,
+  getRecommendedProperties,
+  toggleLike,
+  incrementShare,
+  addPropertyReview,
+  // Helpers réutilisés par accommodationController (création admin complète
+  // d'un hébergement) — évite de dupliquer la logique d'upload/parsing.
+  uploadFilesToCloudinary,
+  parseAmenities,
+  parseStringArray,
+  parseNonNegativeAmount,
+  parseAddress,
+  parseGeoLocation,
+  buildBasePropertyData,
+  parseNumericField,
+  serializeSalePublic,
+  serializeRentalPublic,
 };

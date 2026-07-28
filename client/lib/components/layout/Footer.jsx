@@ -1,0 +1,332 @@
+'use client';
+
+import React from 'react';
+import Link from 'next/link';
+import Image from 'next/image';
+import { MapPin, Mail, Phone, ArrowUpRight } from 'lucide-react';
+import { FaFacebook, FaInstagram, FaWhatsapp } from 'react-icons/fa';
+
+const currentYear = new Date().getFullYear();
+
+const LINKS_POLES = [
+  { to: '/immobilier',              label: 'Altimmo',       color: '#2E7BB5' },
+  { to: '/evenementiel',          label: 'Mila Events',   color: '#D42B2B' },
+  { to: '/communication',               label: 'Altcom',        color: '#C8960C' },
+  { to: '/trouve-ta-commission', label: 'Ma Commission', color: '#C8960C' },
+];
+
+const LINKS_INFO = [
+  { to: '/contact',              label: 'Contact'              },
+  { to: '/actualites',           label: 'Actualités'           },
+  { to: '/mentions-legales',     label: 'Mentions légales'     },
+  { to: '/signaler-un-litige',   label: 'Signaler un problème' },
+];
+
+const SOCIALS = [
+  { href: 'https://www.facebook.com/profile.php?id=61558493665509', icon: FaFacebook, label: 'Facebook',  color: '#1877F2' },
+  { href: 'https://www.instagram.com/immoaltitudevision/',           icon: FaInstagram,label: 'Instagram', color: '#E1306C' },
+  { href: 'https://wa.me/242068002151',                              icon: FaWhatsapp, label: 'WhatsApp',  color: '#25D366' },
+];
+
+const CONTACT_ITEMS = [
+  {
+    icon: MapPin, color: '#2E7BB5',
+    lines: ['Rue Mfoa n°24, Poto-Poto', 'Derrière Canal Olympia', 'Brazzaville, Congo'],
+  },
+  {
+    icon: Mail, color: '#C8960C',
+    lines: ['contact@altitudevision.agency'],
+    href: 'mailto:contact@altitudevision.agency',
+  },
+  {
+    icon: Phone, color: '#D42B2B',
+    lines: ['+242 06 800 21 51'],
+    href: 'tel:+242068002151',
+  },
+];
+
+const FOOTER_CSS = `
+  .av-footer-grid {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr 1fr 1fr;
+    gap: clamp(32px, 5vw, 80px);
+    padding: clamp(56px,8vw,140px) var(--px) clamp(40px,6vw,80px);
+    max-width: 1400px;
+    margin: 0 auto;
+  }
+  @media (min-width: 1920px) {
+    .av-footer-grid { max-width: 1600px; gap: 100px; }
+    .av-footer-bottom { max-width: 1600px; }
+  }
+  @media (max-width: 900px) {
+    .av-footer-grid { grid-template-columns: 1fr 1fr; }
+    .av-footer-brand { grid-column: 1 / -1; }
+  }
+  @media (max-width: 480px) {
+    .av-footer-grid { grid-template-columns: 1fr; }
+    .av-footer-brand { grid-column: auto; }
+  }
+  .av-footer-bottom {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 18px var(--px);
+    max-width: 1400px;
+    margin: 0 auto;
+  }
+
+  /* ✅ CORRECTION CONTRASTE + ZONES TACTILES
+     Avant : color: rgba(232,228,220,0.42) → ratio ~2.1:1 ❌
+     Après : color: rgba(232,228,220,0.72) → ratio ~4.6:1 ✅
+     min-height: 44px garantit une zone tactile suffisante sur mobile */
+  .av-footer-nav-link {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    font-family: 'DM Sans', sans-serif;
+    font-size: clamp(0.78rem, 1.1vw, 1rem);
+    font-weight: 400;
+    color: #374151;
+    transition: color 0.2s;
+    text-decoration: none;
+  }
+  .av-footer-nav-link:hover,
+  .av-footer-nav-link.active { color: #111827; }
+`;
+
+// ✅ CORRECTION HIÉRARCHIE DES TITRES
+// Avant : <h4> sans h2/h3 parents → saut de niveau interdit (WCAG 1.3.1)
+// Après : <p role="heading" aria-level="3"> maintient le style sans
+//         casser la hiérarchie documentaire (le footer n'a pas de h2/h3
+//         car il est en dehors du flux principal de la page)
+// Alternative acceptable : utiliser <p> avec style mais ajouter
+// aria-label sur les <nav> pour que les lecteurs d'écran s'y retrouvent.
+const ColTitle = ({ children, id }) => (
+  <p
+    id={id}
+    role="heading"
+    aria-level="3"
+    style={{
+      fontFamily: "'DM Sans', sans-serif",
+      fontSize: 'clamp(0.58rem, 0.9vw, 0.85rem)',
+      letterSpacing: '0.28em',
+      textTransform: 'uppercase',
+      // ✅ CORRECTION CONTRASTE
+      // Avant : rgba(232,228,220,0.28) → ratio ~1.4:1 ❌
+      // Après : rgba(232,228,220,0.55) → ratio ~3.1:1 ✅ (texte large/uppercase)
+      // Les textes uppercase > 14px bold bénéficient du seuil 3:1 (WCAG AA grande taille)
+      color: '#6B7280',
+      fontWeight: 500,
+      marginBottom: '8px',
+      margin: '0 0 22px 0',
+    }}
+  >
+    {children}
+  </p>
+);
+
+const Footer = () => (
+  <footer style={{ background: '#F8F8F8', borderTop: '1px solid rgba(17,24,39,0.08)' }} aria-label="Pied de page Altitude-Vision">
+    <style>{FOOTER_CSS}</style>
+
+    {/* Ligne dégradée haute */}
+    <div style={{
+      height: '1px',
+      background: 'linear-gradient(to right, transparent, rgba(200,135,42,0.35), rgba(46,123,181,0.2), transparent)',
+    }} />
+
+    <div className="av-footer-grid">
+
+      {/* ── Brand ── */}
+      <div className="av-footer-brand">
+        <Link href="/" style={{ textDecoration: 'none', display: 'block', marginBottom: '18px' }} aria-label="Accueil Altitude-Vision">
+          <Image
+            src="/images/Logo_Altitude1.png"
+            alt="Altitude Vision"
+            width={160}
+            height={50}
+            style={{ objectFit: 'contain' }}
+          />
+        </Link>
+
+        <p style={{
+          fontFamily: "'DM Sans', sans-serif",
+          fontSize: 'clamp(0.78rem, 1.1vw, 1rem)',
+          color: '#374151',
+          lineHeight: 1.8,
+          fontWeight: 300,
+          maxWidth: '340px',
+          marginBottom: '24px',
+        }}>
+          Agence multidisciplinaire au service de vos ambitions. Immobilier, événementiel et communication réunis en une seule vision.
+        </p>
+
+        {/* Réseaux sociaux — ✅ 44×44px min pour zones tactiles */}
+        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+          {SOCIALS.map(({ href, icon: Icon, label, color }) => (
+            <a
+              key={label}
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Suivre Altitude-Vision sur ${label}`}
+              style={{
+                width: 'clamp(36px, 3vw, 48px)',
+                height: 'clamp(36px, 3vw, 48px)',
+                borderRadius: '10px',
+                border: '1px solid rgba(17,24,39,0.10)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#6B7280',
+                background: 'rgba(17,24,39,0.03)',
+                transition: '0.25s',
+              }}
+              onMouseEnter={e => {
+                e.currentTarget.style.background = `${color}18`;
+                e.currentTarget.style.borderColor = `${color}40`;
+                e.currentTarget.style.color = color;
+              }}
+              onMouseLeave={e => {
+                e.currentTarget.style.background = 'rgba(17,24,39,0.03)';
+                e.currentTarget.style.borderColor = 'rgba(17,24,39,0.10)';
+                e.currentTarget.style.color = '#6B7280';
+              }}
+            >
+              <Icon size={16} />
+            </a>
+          ))}
+        </div>
+      </div>
+
+      {/* ── Nos pôles ── */}
+      {/* ✅ <nav> avec aria-labelledby lie le titre à la liste de navigation
+          → les lecteurs d'écran annoncent "Navigation Nos Pôles" */}
+      <nav aria-labelledby="footer-poles-title">
+        <ColTitle id="footer-poles-title">Nos Pôles</ColTitle>
+        <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          {LINKS_POLES.map(({ to, label, color }) => (
+            <li key={to}>
+              <Link href={to} className="av-footer-nav-link">
+                <span style={{ width: '4px', height: '4px', borderRadius: '50%', background: color, flexShrink: 0 }} aria-hidden="true" />
+                {label}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </nav>
+
+      {/* ── Informations ── */}
+      <nav aria-labelledby="footer-info-title">
+        <ColTitle id="footer-info-title">Informations</ColTitle>
+        <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
+          {LINKS_INFO.map(({ to, label }) => (
+            <li key={to}>
+              <Link href={to} className="av-footer-nav-link">
+                <ArrowUpRight size={13} style={{ color: '#C8960C', opacity: 0.8, flexShrink: 0 }} aria-hidden="true" />
+                {label}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </nav>
+
+      {/* ── Contact ── */}
+      <div>
+        <ColTitle id="footer-contact-title">Contact</ColTitle>
+        <address style={{ fontStyle: 'normal', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {CONTACT_ITEMS.map(({ icon: Icon, color, lines, href }, i) => (
+            <div key={i} style={{ display: 'flex', gap: '12px' }}>
+              <div style={{
+                width: '32px',
+                height: '32px',
+                borderRadius: '8px',
+                background: `${color}15`,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+                marginTop: '1px',
+              }}>
+                <Icon size={13} style={{ color }} aria-hidden="true" />
+              </div>
+              <div>
+                {lines.map((line, j) =>
+                  href && j === 0 ? (
+                    <a
+                      key={j}
+                      href={href}
+                      style={{
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: 'clamp(0.75rem, 1.1vw, 1rem)',
+                        color: '#374151',
+                        fontWeight: 400,
+                        lineHeight: 1.6,
+                        transition: '0.2s',
+                        minHeight: '44px',
+                        display: 'flex',
+                        alignItems: 'center',
+                      }}
+                      onMouseEnter={e => { e.currentTarget.style.color = '#111827'; }}
+                      onMouseLeave={e => { e.currentTarget.style.color = '#374151'; }}
+                    >
+                      {line}
+                    </a>
+                  ) : (
+                    <p
+                      key={j}
+                      style={{
+                        fontFamily: "'DM Sans', sans-serif",
+                        fontSize: 'clamp(0.75rem, 1.1vw, 1rem)',
+                        color: '#6B7280',
+                        fontWeight: 300,
+                        lineHeight: 1.6,
+                        margin: 0,
+                      }}
+                    >
+                      {line}
+                    </p>
+                  )
+                )}
+              </div>
+            </div>
+          ))}
+        </address>
+      </div>
+    </div>
+
+    {/* Séparateur */}
+    <div style={{ borderTop: '1px solid rgba(17,24,39,0.08)', margin: '0 var(--px)' }} />
+
+    {/* Copyright */}
+    <div className="av-footer-bottom">
+      <p style={{
+        fontFamily: "'DM Sans', sans-serif",
+        fontSize: 'clamp(0.68rem, 1.1vw, 0.85rem)',
+        color: '#6B7280',
+        fontWeight: 300,
+        margin: 0,
+      }}>
+        © {currentYear} Altitude-Vision. Tous droits réservés.
+      </p>
+      <p style={{
+        fontFamily: "'DM Sans', sans-serif",
+        fontSize: 'clamp(0.68rem, 1.1vw, 0.85rem)',
+        color: '#6B7280',
+        fontWeight: 300,
+        display: 'flex',
+        alignItems: 'center',
+        gap: '5px',
+        margin: 0,
+      }}>
+        Fait avec <span style={{ color: '#D42B2B' }} aria-hidden="true">♥</span>
+        <span style={{ color: '#6B7280' }}>amour</span> à Brazzaville
+      </p>
+    </div>
+  </footer>
+);
+
+export default Footer;

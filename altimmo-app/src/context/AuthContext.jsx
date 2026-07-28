@@ -1,0 +1,181 @@
+import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
+import { Alert } from 'react-native';
+import api, { saveToken, getToken, deleteToken, setSessionInvalidatedHandler } from '../services/api';
+import { enregistrerNotifications, dissocierNotifications } from '../services/notificationsService';
+import { disconnectSocket } from '../services/socketService';
+
+const AuthContext = createContext({});
+
+export async function restoreStoredSession({
+  getStoredToken = getToken,
+  removeStoredToken = deleteToken,
+  apiClient = api,
+  timeoutMs = 5000,
+} = {}) {
+  const storedToken = await getStoredToken();
+  if (!storedToken) return null;
+
+  let timeoutId;
+  try {
+    const timeoutPromise = new Promise((_, reject) => {
+      timeoutId = setTimeout(() => reject(new Error('timeout')), timeoutMs);
+    });
+    const response = await Promise.race([
+      apiClient.get('/users/me', {
+        headers: { Authorization: `Bearer ${storedToken}` },
+      }),
+      timeoutPromise,
+    ]);
+    const user = response.data?.data?.user || response.data?.user || null;
+    if (!user) throw new Error('invalid session response');
+    return { token: storedToken, user };
+  } catch {
+    await removeStoredToken();
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export const AuthProvider = ({ children }) => {
+  const [user,    setUser]    = useState(null);
+  const [token,   setToken]   = useState(null);
+  const [loading, setLoading] = useState(true);
+  // true entre la création d'un nouveau compte Google et la soumission
+  // de CompleterProfilScreen (téléphone, rôle définitif, certifications)
+  const [needsProfileCompletion, setNeedsProfileCompletion] = useState(false);
+
+  useEffect(() => { loadStoredAuth(); }, []);
+  useEffect(() => {
+    setSessionInvalidatedHandler(() => {
+      disconnectSocket();
+      setToken(null);
+      setUser(null);
+      setNeedsProfileCompletion(false);
+    });
+    return () => setSessionInvalidatedHandler(null);
+  }, []);
+
+  const loadStoredAuth = async () => {
+    try {
+      const session = await restoreStoredSession();
+      if (session) {
+        setToken(session.token);
+        setUser(session.user);
+        if (session.user?._id) {
+          enregistrerNotifications(session.user._id).catch(() => {});
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const login = async (email, password) => {
+    try {
+      const response = await api.post('/auth/login', { email, password });
+      const token = response.data.token;
+      const user = response.data.data?.user || response.data.user;
+      await saveToken(token);
+      setToken(token);
+      setUser(user);
+      enregistrerNotifications(user?._id).catch(() => {});
+      return user;
+    } catch (error) {
+      throw error;
+    }
+  };
+
+  const register = async (userData) => {
+    const res = await api.post('/auth/signup', userData);
+    return res.data;
+  };
+
+  const loginWithGoogle = async (googlePayload) => {
+    try {
+      const response = await api.post('/auth/google', {
+        ...googlePayload, // contient idToken
+        role:  googlePayload.role || 'Client',
+        phone: googlePayload.phone || null,
+      });
+      const token     = response.data.token;
+      const user      = response.data.data?.user || response.data.user;
+      const isNewUser = response.data?.isNewUser ?? false;
+      if (!token) throw new Error('Token manquant dans la réponse /auth/google');
+      await saveToken(token);
+      setToken(token);
+      setUser(user);
+      if (isNewUser) setNeedsProfileCompletion(true);
+      enregistrerNotifications(user?._id).catch(() => {});
+      return { user, isNewUser };
+    } catch (error) {
+      const code = error?.code || error?.message || '';
+      if (
+        code.includes('SIGN_IN_CANCELLED') ||
+        code === 'ERR_CANCELED' ||
+        code.includes('cancel')
+      ) {
+        return; // Utilisateur a annulé — silencieux
+      }
+      if (code.includes('IN_PROGRESS')) {
+        return; // Déjà en cours — silencieux
+      }
+      if (code.includes('PLAY_SERVICES_NOT_AVAILABLE')) {
+        Alert.alert(
+          'Google Play Services requis',
+          'Veuillez mettre à jour Google Play Services sur votre appareil.'
+        );
+        return;
+      }
+      Alert.alert(
+        'Connexion Google échouée',
+        'Impossible de se connecter avec Google. Utilisez votre email et mot de passe.'
+      );
+    }
+  };
+
+  const logout = async () => {
+    await dissocierNotifications().catch(() => {});
+    await deleteToken();
+    disconnectSocket();
+    setToken(null);
+    setUser(null);
+    setNeedsProfileCompletion(false);
+  };
+
+  const updateUser = (data) => setUser((prev) => ({ ...prev, ...data }));
+
+  // Appelé par CompleterProfilScreen après un PATCH /users/complete-profile
+  // réussi — referme l'écran de complétion (AppNavigator bascule sur Main).
+  const markProfileCompleted = (updatedUser) => {
+    if (updatedUser) updateUser(updatedUser);
+    setNeedsProfileCompletion(false);
+  };
+
+  const refreshSession = async (newToken, updatedUser) => {
+    if (newToken) {
+      await saveToken(newToken);
+      setToken(newToken);
+    }
+    if (updatedUser) {
+      setUser((prev) => ({ ...prev, ...updatedUser }));
+    }
+  };
+
+  const role = useMemo(() => user?.role?.toLowerCase(), [user?.role]);
+
+  return (
+    <AuthContext.Provider value={{
+      user, token, loading, needsProfileCompletion,
+      login, loginWithGoogle, register, logout, updateUser, refreshSession, markProfileCompleted,
+      isAdmin:         role === 'admin',
+      isCollaborateur: role === 'collaborateur',
+      isProprietaire:  role === 'proprietaire',
+      canAdd:          ['admin', 'collaborateur', 'proprietaire'].includes(role),
+    }}>
+      {children}
+    </AuthContext.Provider>
+  );
+};
+
+export const useAuth = () => useContext(AuthContext);

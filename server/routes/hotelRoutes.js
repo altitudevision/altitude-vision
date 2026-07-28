@@ -1,0 +1,106 @@
+const express = require('express');
+const auth = require('../controllers/authController');
+const ctrl = require('../controllers/hotelController');
+const roomCategoryCtrl = require('../controllers/roomCategoryController');
+const roomCtrl = require('../controllers/roomController');
+const roomAssignmentCtrl = require('../controllers/roomAssignmentController');
+const reservationCtrl = require('../controllers/hotelReservationController');
+const staffCtrl = require('../controllers/hotelStaffAssignmentController');
+const inventoryCtrl = require('../controllers/hotelInventoryController');
+const { requireHotelCapability } = require('../middleware/hotelAccessMiddleware');
+const { HOTEL_OPERATIONAL_CAPABILITIES } = require('../constants/hotelAccessConstants');
+const { ROLES_ALTIMMO } = require('../utils/roles');
+const { upload } = require('../config/cloudinary');
+
+const router = express.Router();
+
+// Public — liste et fiche hôtel (pages publiques), AVANT auth.protect.
+router.get('/public', ctrl.listPublic);
+router.get('/public/:id', ctrl.getPublic);
+
+// Sprint C — disponibilité + demande de réservation, accessibles sans
+// compte. `auth.optionalAuth` attache req.user si un jeton valide est
+// fourni (pour rattacher la demande à un compte client existant), sans
+// jamais l'exiger — voir hotelReservationController.createPublicReservation.
+router.get('/:hotelId/availability', auth.optionalAuth, reservationCtrl.getPublicAvailability);
+router.post('/:hotelId/reservations', auth.optionalAuth, reservationCtrl.createPublicReservation);
+
+router.use(auth.protect);
+
+// F2.6 — hôtels accessibles à l'utilisateur courant (Admin, manager legacy ou rattachement actif).
+// Placée avant '/:id' générique pour ne jamais être capturée par le paramètre.
+router.get('/accessible', staffCtrl.accessibleHotels);
+
+// F2.6 — gouvernance des accès hôteliers (gestion du personnel rattaché).
+const staffView = requireHotelCapability(HOTEL_OPERATIONAL_CAPABILITIES.STAFF_ASSIGNMENT_VIEW, (req) => req.params.hotelId);
+const staffManage = requireHotelCapability(HOTEL_OPERATIONAL_CAPABILITIES.STAFF_ASSIGNMENT_MANAGE, (req) => req.params.hotelId);
+router.get('/:hotelId/staff-assignments', staffView, staffCtrl.list);
+router.post('/:hotelId/staff-assignments', staffManage, staffCtrl.create);
+router.get('/:hotelId/staff-assignments/:assignmentId', staffView, staffCtrl.get);
+router.patch('/:hotelId/staff-assignments/:assignmentId', staffManage, staffCtrl.update);
+router.post('/:hotelId/staff-assignments/:assignmentId/suspend', staffManage, staffCtrl.suspend);
+router.post('/:hotelId/staff-assignments/:assignmentId/reactivate', staffManage, staffCtrl.reactivate);
+router.post('/:hotelId/staff-assignments/:assignmentId/revoke', staffManage, staffCtrl.revoke);
+
+// Staff (dashboard admin) — placées AVANT '/:id' pour ne jamais être
+// capturées par le paramètre générique.
+router.post('/admin', auth.restrictTo(...ROLES_ALTIMMO), upload.array('images', 10), ctrl.createFull);
+router.put('/admin/:hotelId', auth.restrictTo(...ROLES_ALTIMMO), upload.array('images', 10), ctrl.updateFull);
+router.get('/admin/list', auth.restrictTo(...ROLES_ALTIMMO), ctrl.listAdmin);
+router.get('/status/pending', auth.restrictTo(...ROLES_ALTIMMO), ctrl.pending);
+// Contrôle final (audit Sprint B2) — réconciliation manuelle en cas de
+// désynchronisation Hotel↔Accommodation constatée (voir hotelService.
+// resyncLinkedAccommodations). Réservé au staff : action de récupération
+// d'incident, jamais un levier de cycle de vie normal.
+router.post('/:id/resync', auth.restrictTo(...ROLES_ALTIMMO), ctrl.resync);
+
+// Propriétaire — "Mes hôtels" (mêmes contrôleurs que le dashboard admin ;
+// ownership vérifiée dans le contrôleur, jamais uniquement côté route).
+router.get('/mine', ctrl.mine);
+router.post('/mine', upload.array('images', 10), ctrl.createFull);
+router.put('/mine/:hotelId', upload.array('images', 10), ctrl.updateFull);
+router.post('/:id/submit', ctrl.submit);
+router.post('/:id/duplicate', ctrl.duplicate);
+router.patch('/:id/deactivate', ctrl.deactivate);
+router.patch('/:id/reactivate', ctrl.reactivate);
+router.delete('/:id', ctrl.remove);
+
+// Catégories de chambres (propriétaire + staff, filtré par assertHotelAccess)
+router.get('/:hotelId/room-categories', roomCategoryCtrl.list);
+router.post('/:hotelId/room-categories', roomCategoryCtrl.create);
+router.patch('/room-categories/:id', roomCategoryCtrl.update);
+router.delete('/room-categories/:id', roomCategoryCtrl.remove);
+router.post('/room-categories/:id/duplicate', roomCategoryCtrl.duplicate);
+router.patch('/room-categories/:id/deactivate', roomCategoryCtrl.deactivate);
+router.patch('/room-categories/:id/activate', roomCategoryCtrl.activate);
+router.get('/room-categories/:id/rate-plans', roomCategoryCtrl.listRates);
+router.post('/room-categories/:id/rate-plans', roomCategoryCtrl.upsertRate);
+router.delete('/room-categories/:id/rate-plans/:rateId', roomCategoryCtrl.archiveRate);
+
+// Sprint D — chambres physiques (propriétaire + staff, filtré par assertHotelAccess)
+router.get('/:hotelId/rooms', roomCtrl.list);
+router.post('/:hotelId/rooms', roomCtrl.create);
+router.patch('/rooms/:id', roomCtrl.update);
+router.delete('/rooms/:id', roomCtrl.remove);
+
+const inventoryView = requireHotelCapability(HOTEL_OPERATIONAL_CAPABILITIES.INVENTORY_VIEW, (req) => req.params.hotelId);
+const inventoryManage = requireHotelCapability(HOTEL_OPERATIONAL_CAPABILITIES.INVENTORY_MANAGE, (req) => req.params.hotelId);
+router.get('/:hotelId/inventory/calendar', inventoryView, inventoryCtrl.calendar);
+router.patch('/:hotelId/inventory/range', inventoryManage, inventoryCtrl.updateRange);
+router.post('/:hotelId/inventory/rebuild', inventoryManage, inventoryCtrl.rebuild);
+
+// Sprint D — affectation de chambre (accès résolu via l'hôtel de la
+// réservation, jamais un :hotelId d'URL — voir roomAssignmentController).
+router.post('/room-assignments', roomAssignmentCtrl.assign);
+router.post('/room-assignments/auto', roomAssignmentCtrl.autoAssign);
+router.patch('/room-assignments/change', roomAssignmentCtrl.change);
+router.patch('/room-assignments/release', roomAssignmentCtrl.release);
+
+// Staff — validate|reject|suspend|unsuspend (même convention qu'Accommodation)
+router.patch('/:id/:action', auth.restrictTo(...ROLES_ALTIMMO), ctrl.reviewDecision);
+
+// Sélecteur admin (Sprint Hôtel, inchangé) — routes génériques en dernier
+router.get('/', auth.restrictTo(...ROLES_ALTIMMO), ctrl.list);
+router.get('/:id', ctrl.getOne);
+
+module.exports = router;

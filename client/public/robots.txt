@@ -1,0 +1,50 @@
+# robots.txt — Altitude-Vision
+# https://altitudevision.agency/robots.txt
+
+User-agent: *
+
+# Autoriser tout le contenu public
+Allow: /
+Allow: /altimmo
+Allow: /mila-events
+Allow: /altcom
+Allow: /contact
+Allow: /actualites
+Allow: /altimmo/annonces
+Allow: /altimmo/property/
+Allow: /mila-events/annonces
+Allow: /mila-events/event/
+Allow: /altcom/annonces
+Allow: /altcom/portfolio/
+Allow: /contact
+Allow: /actualites
+
+# Bloquer le dashboard et les pages privées
+Disallow: /dashboard/
+Disallow: /dashboard
+Disallow: /admin/
+Disallow: /api/
+Disallow: /login
+Disallow: /register
+Disallow: /mon-compte
+Disallow: /profile
+Disallow: /favoris
+Disallow: /mes-biens
+
+# Bloquer les paramètres de recherche inutiles
+Disallow: /*?page=
+Disallow: /*?sort=
+Disallow: /*?filter=
+
+# Sitemap
+Sitemap: https://altitudevision.agency/sitemap.xml
+
+# Crawl-delay pour les bots moins prioritaires
+User-agent: AhrefsBot
+Crawl-delay: 10
+
+User-agent: SemrushBot
+Crawl-delay: 10
+
+User-agent: MJ12bot
+Disallow: /

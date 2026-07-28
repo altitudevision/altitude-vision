@@ -1,0 +1,645 @@
+// server/controllers/propertyController.js
+const asyncHandler = require('express-async-handler');
+const Property = require('../models/Property');
+const User = require('../models/User');
+const APIFeatures = require('../utils/apiFeatures');
+const { uploadToCloudinary } = require('../config/cloudinary');
+const { logAction, buildAuteur } = require('../services/actionLogService');
+const logger = require('../utils/logger');
+const { notifyMany } = require('../services/notificationService');
+
+// ============================================================
+// 🛠️ UTILITAIRES
+// ============================================================
+
+/**
+ * Upload tous les fichiers en mémoire (multer.memoryStorage) vers Cloudinary.
+ * ✅ OPTIMISATION IMAGES :
+ *   - quality:'auto'      → Cloudinary choisit la compression optimale
+ *   - fetch_format:'auto' → WebP si le navigateur le supporte, sinon JPEG
+ *   - width:1200          → redimensionne si l'image dépasse 1200px
+ *   - crop:'limit'        → ne redimensionne PAS si déjà < 1200px
+ *
+ * Résultat : une photo de 3 Mo devient ~150-300 Ko selon le contenu.
+ * Économie estimée par PageSpeed : 101 Ko sur la page d'accueil.
+ */
+const uploadFilesToCloudinary = async (files = [], folder = 'altitude-vision/properties') => {
+  if (!files || files.length === 0) return [];
+  const uploads = await Promise.all(
+    files.map(file =>
+      uploadToCloudinary(file.buffer, {
+        folder,
+        resource_type: 'image',
+        quality:        'auto',   // ✅ compression intelligente
+        fetch_format:   'auto',   // ✅ WebP si supporté par le navigateur
+        width:          1200,     // ✅ largeur max en pixels
+        crop:           'limit',  // ✅ ne redimensionne pas les petites images
+      })
+    )
+  );
+  return uploads.map(result => result.secure_url).filter(Boolean);
+};
+
+/**
+ * Nettoie le champ amenities (tableau ou string)
+ */
+const parseAmenities = (amenities) => {
+  if (Array.isArray(amenities)) {
+    return amenities.map(a => (typeof a === 'string' ? a.trim() : a)).filter(Boolean);
+  }
+  if (typeof amenities === 'string') {
+    try {
+      const parsed = JSON.parse(amenities);
+      if (Array.isArray(parsed)) {
+        return parsed.map(a => (typeof a === 'string' ? a.trim() : a)).filter(Boolean);
+      }
+    } catch (e) {
+      return amenities.split(',').map(a => a.trim()).filter(Boolean);
+    }
+  }
+  return [];
+};
+
+const parseStringArray = (value) => {
+  if (Array.isArray(value)) {
+    return value.map(item => (typeof item === 'string' ? item.trim() : item)).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) {
+        return parsed.map(item => (typeof item === 'string' ? item.trim() : item)).filter(Boolean);
+      }
+    } catch (e) {
+      return value.split(',').map(item => item.trim()).filter(Boolean);
+    }
+    return value.trim() ? [value.trim()] : [];
+  }
+  return [];
+};
+
+// ============================================================
+// 🎮 CONTRÔLEURS PRINCIPAUX
+// ============================================================
+
+/**
+ * @description Créer un bien immobilier
+ * @route POST /api/properties
+ */
+const createProperty = asyncHandler(async (req, res, next) => {
+  logger.info('--- 🆕 Création de propriété ---');
+
+  // 1. Upload des images vers Cloudinary (avec optimisation WebP)
+  const imagePaths = await uploadFilesToCloudinary(req.files);
+  logger.info('📸 Images Cloudinary:', imagePaths);
+
+  // 2. Préparation des données
+  const {
+    title, description, price, pole, status, availability, type,
+    surface, bedrooms, bathrooms, amenities,
+    livingRooms, kitchens, constructionType, cautionMultiplicateur,
+    profilsLocataireRecherches, documentsRequis,
+    longitude, latitude, address, location
+  } = req.body;
+
+  // 3. Parsing de l'adresse
+  let addressData = {};
+  if (typeof address === 'string') {
+    try { addressData = JSON.parse(address); }
+    catch (e) { addressData = address || {}; }
+  } else {
+    addressData = address || {};
+  }
+
+  const finalAddress = {
+    arrondissement: addressData.arrondissement || req.body['address[arrondissement]'],
+    street:         addressData.street || req.body['address[street]'],
+    city:           addressData.city || req.body['address[city]'] || 'Brazzaville'
+  };
+
+  // 4. Parsing de la Location (GeoJSON)
+  let finalLocation = undefined;
+  if (location) {
+    if (typeof location === 'string') {
+      try { finalLocation = JSON.parse(location); } catch (e) {}
+    } else {
+      finalLocation = location;
+    }
+  }
+
+  // 5. Création en base
+  const newProperty = await Property.create({
+    owner:           req.user.id,
+    title,
+    description,
+    price:           parseFloat(price),
+    pole,
+    status,
+    availability,
+    type,
+    address:         finalAddress,
+    surface:         parseFloat(surface),
+    bedrooms:        parseInt(bedrooms    || 0),
+    bathrooms:       parseInt(bathrooms   || 0),
+    livingRooms:     parseInt(livingRooms || 0),
+    kitchens:        parseInt(kitchens    || 0),
+    constructionType,
+    cautionMultiplicateur: cautionMultiplicateur !== undefined ? parseFloat(cautionMultiplicateur) : 2,
+    profilsLocataireRecherches: parseStringArray(profilsLocataireRecherches),
+    documentsRequis: parseStringArray(documentsRequis),
+    amenities:       parseAmenities(amenities),
+    longitude,
+    latitude,
+    location:        finalLocation,
+    images:          imagePaths,
+    statusAdmin:     'En attente'
+  });
+
+  logger.success('✅ Propriété créée :', newProperty._id);
+
+  res.status(201).json({
+    status: 'success',
+    data: { property: newProperty },
+  });
+
+  logAction({
+    action: 'Bien immobilier ajouté',
+    description: `"${newProperty.title}" (${newProperty.type || ''}) ajouté dans Altimmo`,
+    module: 'Altimmo',
+    typeAction: 'CRÉATION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(newProperty._id), type: 'Property', nom: newProperty.title },
+    req,
+  });
+});
+
+/**
+ * @description Obtenir tous les biens (Public)
+ * @route GET /api/properties
+ */
+const getAllProperties = asyncHandler(async (req, res) => {
+  const isAdmin = req.user && req.user.role === 'Admin';
+
+  if (!isAdmin) req.query.statusAdmin = 'Validée';
+  req.query.availability = 'Disponible';
+
+  // Forcer le pôle Altimmo pour les routes publiques (éviter biens MilaEvents/Altcom)
+  if (!isAdmin) req.query.pole = 'Altimmo';
+
+  // Remapper city/arrondissement → address.city / address.arrondissement (champs imbriqués MongoDB)
+  if (req.query.city) {
+    req.query['address.city'] = { $regex: new RegExp(`^${req.query.city}$`, 'i') };
+    delete req.query.city;
+  }
+  if (req.query.arrondissement) {
+    req.query['address.arrondissement'] = { $regex: new RegExp(`^${req.query.arrondissement}$`, 'i') };
+    delete req.query.arrondissement;
+  }
+
+  // Compter le total pour la pagination infinie côté mobile
+  const countFeatures = new APIFeatures(Property.find(), { ...req.query }).filter();
+
+  const features = new APIFeatures(Property.find(), req.query)
+    .filter()
+    .sort()
+    .limitFields()
+    .paginate();
+
+  const [properties, total] = await Promise.all([
+    features.query,
+    countFeatures.query.countDocuments(),
+  ]);
+
+  res.status(200).json({
+    status: 'success',
+    results: properties.length,
+    total,
+    data: { properties, total },
+  });
+});
+
+/**
+ * @description Obtenir les biens en attente (ADMIN)
+ * @route GET /api/properties/status/pending
+ */
+const getPendingProperties = asyncHandler(async (req, res) => {
+  logger.info('📡 [Admin] Récupération des annonces en attente...');
+
+  const properties = await Property.find({ statusAdmin: 'En attente' })
+    .populate('owner', 'name email photo role phone')
+    .sort('-createdAt');
+
+  logger.success('✅', properties.length, 'annonces en attente.');
+
+  res.status(200).json({
+    status: 'success',
+    results: properties.length,
+    data: { properties },
+  });
+});
+
+/**
+ * @description Middleware pour les dernières propriétés
+ */
+const getLatestProperties = (req, res, next) => {
+  req.query.limit       = '5';
+  req.query.sort        = '-createdAt';
+  req.query.statusAdmin = 'Validée';
+  next();
+};
+
+/**
+ * @description Obtenir un bien par ID
+ * @route GET /api/properties/:id
+ */
+const getProperty = asyncHandler(async (req, res) => {
+  const property = await Property.findByIdAndUpdate(
+    req.params.id,
+    { $inc: { views: 1 } },
+    { new: true }
+  ).populate('owner', 'name email photo phone');
+
+  if (!property) {
+    res.status(404);
+    throw new Error('Bien immobilier non trouvé.');
+  }
+
+  const isAdmin = req.user && req.user.role === 'Admin';
+  const isOwner = req.user && property.owner &&
+    property.owner._id.toString() === req.user.id.toString();
+
+  if (property.statusAdmin !== 'Validée' && !isAdmin && !isOwner) {
+    res.status(403);
+    throw new Error('Cette propriété est en attente de validation.');
+  }
+
+  res.status(200).json({
+    status: 'success',
+    data: { property },
+  });
+});
+
+/**
+ * @description Liker / unliker un bien (toggle)
+ * @route POST /api/properties/:id/like
+ */
+const toggleLike = asyncHandler(async (req, res) => {
+  const property = await Property.findById(req.params.id);
+  if (!property) { res.status(404); throw new Error('Bien introuvable.'); }
+
+  const userId  = req.user._id;
+  const hasLiked = property.likes.some(id => id.toString() === userId.toString());
+  const update  = hasLiked
+    ? { $pull: { likes: userId } }
+    : { $addToSet: { likes: userId } };
+
+  const updated = await Property.findByIdAndUpdate(req.params.id, update, { new: true });
+  res.status(200).json({
+    status:  'success',
+    liked:   !hasLiked,
+    likes:   updated.likes.length,
+  });
+});
+
+/**
+ * @description Incrémenter le compteur de partages
+ * @route POST /api/properties/:id/share
+ */
+const incrementShare = asyncHandler(async (req, res) => {
+  const updated = await Property.findByIdAndUpdate(
+    req.params.id,
+    { $inc: { shares: 1 } },
+    { new: true }
+  );
+  if (!updated) { res.status(404); throw new Error('Bien introuvable.'); }
+  res.status(200).json({ status: 'success', shares: updated.shares });
+});
+
+/**
+ * @description Obtenir les biens de l'utilisateur connecté
+ * @route GET /api/properties/my-properties
+ */
+const getMyProperties = asyncHandler(async (req, res) => {
+  const properties = await Property.find({ owner: req.user.id }).sort('-createdAt');
+
+  res.status(200).json({
+    status: 'success',
+    results: properties.length,
+    data: { properties },
+  });
+});
+
+/**
+ * @description Mettre à jour une propriété
+ * @route PUT /api/properties/:id
+ */
+const updateProperty = asyncHandler(async (req, res) => {
+  const property = await Property.findById(req.params.id);
+
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  const isAdmin = req.user.role === 'Admin';
+  const isOwner = property.owner && property.owner.toString() === req.user.id.toString();
+
+  if (!isAdmin && !isOwner) {
+    res.status(403);
+    throw new Error('Vous ne pouvez modifier que vos propres biens.');
+  }
+
+  // Champs interdits à la modification directe
+  const excludedFields = ['_id', 'owner', 'createdAt', 'reviewedAt', 'images'];
+  const updateData = { ...req.body };
+  excludedFields.forEach(field => delete updateData[field]);
+  delete updateData.statusAdmin; // toujours exclu du body
+  // Un propriétaire qui modifie son bien repasse en modération
+  if (!isAdmin) {
+    updateData.statusAdmin = 'En attente';
+  }
+
+  // 1. Upload des nouvelles images vers Cloudinary (avec optimisation WebP)
+  const newImages = await uploadFilesToCloudinary(req.files);
+  logger.info('📸 Nouvelles images Cloudinary:', newImages);
+
+  // 2. Récupérer les images existantes envoyées par le frontend
+  let existingImages = req.body.existingImages || [];
+  if (typeof existingImages === 'string') {
+    try { existingImages = JSON.parse(existingImages); }
+    catch (e) { existingImages = [existingImages]; }
+  }
+  if (!Array.isArray(existingImages)) existingImages = [];
+
+  // 3. Combiner images existantes + nouvelles
+  if (newImages.length > 0 || existingImages.length > 0) {
+    updateData.images = [...existingImages, ...newImages];
+  }
+
+  // 4. Parsing Adresse
+  if (typeof updateData.address === 'string') {
+    try { updateData.address = JSON.parse(updateData.address); }
+    catch (e) { delete updateData.address; }
+  }
+
+  const addressFromFields = {
+    street: req.body['address[street]'],
+    arrondissement: req.body['address[arrondissement]'],
+    city: req.body['address[city]'],
+  };
+  const hasAddressFromFields = Object.values(addressFromFields).some(value => value !== undefined);
+
+  if (hasAddressFromFields) {
+    updateData.address = {
+      ...(updateData.address || {}),
+      ...Object.fromEntries(Object.entries(addressFromFields).filter(([, value]) => value !== undefined)),
+    };
+    delete updateData['address[street]'];
+    delete updateData['address[arrondissement]'];
+    delete updateData['address[city]'];
+  }
+
+  if (updateData.amenities !== undefined) {
+    updateData.amenities = parseAmenities(updateData.amenities);
+  }
+
+  if (updateData.profilsLocataireRecherches !== undefined) {
+    updateData.profilsLocataireRecherches = parseStringArray(updateData.profilsLocataireRecherches);
+  }
+
+  if (updateData.documentsRequis !== undefined) {
+    updateData.documentsRequis = parseStringArray(updateData.documentsRequis);
+  }
+
+  if (updateData.cautionMultiplicateur !== undefined) {
+    updateData.cautionMultiplicateur = parseFloat(updateData.cautionMultiplicateur);
+  }
+
+  // 5. Parsing Location (GPS)
+  if (updateData.longitude && updateData.latitude) {
+    updateData.location = {
+      type:        'Point',
+      coordinates: [parseFloat(updateData.longitude), parseFloat(updateData.latitude)]
+    };
+  }
+
+  const updatedProperty = await Property.findByIdAndUpdate(
+    req.params.id,
+    updateData,
+    { new: true, runValidators: true }
+  );
+
+  res.status(200).json({
+    status: 'success',
+    data: { property: updatedProperty },
+  });
+
+  logAction({
+    action: 'Bien immobilier modifié',
+    description: `Bien "${updatedProperty?.title}" mis à jour`,
+    module: 'Altimmo',
+    typeAction: 'MODIFICATION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(req.params.id), type: 'Property', nom: updatedProperty?.title },
+    req,
+  });
+});
+
+/**
+ * @description Valider ou Rejeter une propriété (ADMIN)
+ * @route PATCH /api/properties/:id/:action
+ */
+const updatePropertyStatus = asyncHandler(async (req, res) => {
+  const { id, action } = req.params;
+  let newStatusAdmin;
+
+  if (action === 'validate')    newStatusAdmin = 'Validée';
+  else if (action === 'reject') newStatusAdmin = 'Rejetée';
+  else {
+    res.status(400);
+    throw new Error('Action invalide (validate ou reject attendu).');
+  }
+
+  const updatedProperty = await Property.findByIdAndUpdate(
+    id,
+    { statusAdmin: newStatusAdmin, reviewedAt: Date.now() },
+    { new: true }
+  );
+
+  if (!updatedProperty) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  res.status(200).json({
+    status: 'success',
+    message: `Propriété ${newStatusAdmin.toLowerCase()}.`,
+    data: { property: updatedProperty },
+  });
+
+  // Broadcast "nouveau bien publié" à tous les utilisateurs actifs
+  if (newStatusAdmin === 'Validée') {
+    try {
+      const allUsers = await User.find({
+        status: { $nin: ['Suspendu', 'Banni'] },
+      }).select('_id').lean();
+
+      const propertyTitle = updatedProperty.title || 'Nouveau bien disponible';
+      const ville = updatedProperty.address?.city || '';
+      const prix  = updatedProperty.price
+        ? `${updatedProperty.price.toLocaleString('fr-FR')} FCFA`
+        : '';
+
+      notifyMany(
+        allUsers.map(u => u._id),
+        {
+          type:  'new_property',
+          title: '🏠 Nouveau bien disponible !',
+          body:  [propertyTitle, ville, prix].filter(Boolean).join(' · '),
+          data:  { screen: 'DetailAnnonce', params: { id: updatedProperty._id.toString() } },
+        },
+      ).catch(() => {});
+    } catch (err) {
+      logger.error('❌ [notify] Broadcast new_property échoué:', err.message);
+    }
+  }
+
+  logAction({
+    action: action === 'validate' ? 'Bien validé' : 'Bien rejeté',
+    description: `Bien "${updatedProperty.title}" ${newStatusAdmin.toLowerCase()} par l'admin`,
+    module: 'Altimmo',
+    typeAction: action === 'validate' ? 'VALIDATION' : 'REJET',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(id), type: 'Property', nom: updatedProperty.title },
+    req,
+  });
+});
+
+/**
+ * @description Supprimer une propriété
+ * @route DELETE /api/properties/:id
+ */
+const deleteProperty = asyncHandler(async (req, res) => {
+  const property = await Property.findById(req.params.id);
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  const isAdmin = req.user.role === 'Admin';
+  const isOwner = property.owner && property.owner.toString() === req.user.id.toString();
+
+  if (!isAdmin && !isOwner) {
+    res.status(403);
+    throw new Error('Vous ne pouvez supprimer que vos propres biens.');
+  }
+
+  await Property.findByIdAndDelete(req.params.id);
+  res.status(204).json({ status: 'success', data: null });
+
+  logAction({
+    action: 'Bien immobilier supprimé',
+    description: `Bien "${property.title}" supprimé`,
+    module: 'Altimmo',
+    typeAction: 'SUPPRESSION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(property._id), type: 'Property', nom: property.title },
+    req,
+  });
+});
+
+/**
+ * @description Supprimer une propriété (Admin)
+ * @route DELETE /api/properties/admin/:id
+ */
+const adminDeleteProperty = asyncHandler(async (req, res) => {
+  const property = await Property.findByIdAndDelete(req.params.id);
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+  res.status(204).json({ status: 'success', data: null });
+
+  logAction({
+    action: 'Bien supprimé (admin)',
+    description: `Bien "${property.title}" supprimé par un administrateur`,
+    module: 'Altimmo',
+    typeAction: 'SUPPRESSION',
+    auteur: buildAuteur(req.user),
+    cible: { id: String(property._id), type: 'Property', nom: property.title },
+    req,
+  });
+});
+
+/**
+ * @description Marquer / démarquer un bien comme recommandé (Admin)
+ * @route PATCH /api/properties/:id/recommande
+ */
+const setRecommande = asyncHandler(async (req, res) => {
+  const property = await Property.findByIdAndUpdate(
+    req.params.id,
+    { recommande: !!req.body.recommande },
+    { new: true, runValidators: true }
+  );
+
+  if (!property) {
+    res.status(404);
+    throw new Error('Propriété non trouvée.');
+  }
+
+  res.status(200).json({
+    status: 'success',
+    data: { property },
+  });
+});
+
+/**
+ * @description Liste des biens recommandés (validés uniquement)
+ * @route GET /api/properties/recommended
+ */
+const getRecommendedProperties = asyncHandler(async (req, res) => {
+  const publicFilter = { statusAdmin: 'Validée', availability: 'Disponible' };
+
+  let properties = await Property.find({
+    ...publicFilter,
+    recommande: true,
+  })
+    .sort('-updatedAt')
+    .limit(10);
+
+  // Fallback : si aucun bien n'est marqué recommandé par l'admin,
+  // affiche automatiquement les 10 biens les plus chers
+  let isFallback = false;
+  if (properties.length === 0) {
+    properties = await Property.find(publicFilter)
+      .sort('-price')
+      .limit(10);
+    isFallback = true;
+  }
+
+  res.status(200).json({
+    status: 'success',
+    results: properties.length,
+    data: { properties, isFallback },
+  });
+});
+
+// ============================================================
+// 📤 EXPORTS
+// ============================================================
+module.exports = {
+  createProperty,
+  getAllProperties,
+  getPendingProperties,
+  getLatestProperties,
+  getProperty,
+  getMyProperties,
+  updateProperty,
+  updatePropertyStatus,
+  deleteProperty,
+  adminDeleteProperty,
+  setRecommande,
+  getRecommendedProperties,
+  toggleLike,
+  incrementShare,
+};
